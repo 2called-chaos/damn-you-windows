@@ -1,10 +1,14 @@
 # DAMN — Don't Alter My Noise (you, Windows)
 
+**AI disclosure: This line is the only line written by a human**
+
 Something keeps changing your microphone level. Windows makes every new device you plug in the default without asking.
 DAMN watches your audio settings, puts them back when something else changes them, and logs **who probably did it**.
 
 - One portable `damn.exe` (~85 KB). No installer, no admin rights, nothing else to install. Windows 10 and 11.
 - Lives in the tray (red **D**). Double-click it for the live log.
+
+<img src="docs/screenshots/tray_contextmenu.png" alt="DAMN tray menu listing microphones (locked) and speakers (log only)" width="420">
 
 ## Download
 
@@ -31,13 +35,19 @@ Windows doesn't say who changed a setting. DAMN treats a change as yours when:
 - (playback only) the taskbar volume flyout was used or you just pressed a volume key, or
 - you changed it from DAMN's own tray menu ("Set level...", "Preferred default devices").
 
-Your changes are accepted and become the new locked value. Anything else gets reverted. Need to let an app change
-something? **Pause protection for 1 minute** from the tray menu.
+Your changes are accepted and become the new locked value. Anything else gets reverted. The first revert for
+each device in a session shows a notification:
+
+![Notification: DAMN put the mic back to 100% and lists the suspects](docs/screenshots/popup_volume_notify.png)
+
+Need to let an app change something? **Pause protection for 1 minute** from the tray menu.
 
 ### New default devices
 
 When a device you haven't decided about becomes the default, DAMN switches back and asks in a small window at
 the bottom right:
+
+![Prompt asking what to do after a new device was made the default](docs/screenshots/popup_device_prompt.png)
 
 - **Use it (always allow)**: switch to it, and never ask again for this device
 - **Never as default**: always switch back silently
@@ -53,7 +63,11 @@ menu after you've dealt with the culprit.
 
 ## Reading the log
 
-`damn.log` sits next to `damn.exe` (or in `%LOCALAPPDATA%\DAMN` if that folder isn't writable). One line per event:
+`damn.log` sits next to `damn.exe` (or in `%LOCALAPPDATA%\DAMN` if that folder isn't writable). One line per event. Double-click the tray icon to watch it live:
+
+![DAMN log window](docs/screenshots/log_window.png)
+
+A line looks like this:
 
 ```
 2026-12-15 21:04:11  MIC "Headset Mic" 80% -> 34%  REVERTED to 80%  suspects: [Discord.exe (pid 4242, mic stream active, foreground), chrome.exe (pid 777, mic stream open)]
