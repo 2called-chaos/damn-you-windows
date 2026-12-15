@@ -1,0 +1,44 @@
+name: build
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write # needed to create releases on tags
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Test
+        run: dotnet test tests/Damn.Tests -c Release
+
+      - name: Build damn.exe
+        shell: pwsh
+        run: |
+          $version = "0.0.0"
+          if ("${{ github.ref_type }}" -eq "tag") { $version = "${{ github.ref_name }}".TrimStart("v") }
+          dotnet build src/Damn -c Release -p:Version=$version
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          Copy-Item src/Damn/bin/Release/net48/damn.exe artifacts/damn.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: damn
+          path: artifacts/damn.exe
+
+      - name: Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/damn.exe
+          generate_release_notes: true

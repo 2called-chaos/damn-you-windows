@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Developer tool: changes audio settings on purpose so you can check that DAMN reacts. Not shipped in releases. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>damn-poke</AssemblyName>
+    <RootNamespace>DamnPoke</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\src\Damn\Audio\CoreAudioInterop.cs" Link="Audio\CoreAudioInterop.cs" />
+    <Compile Include="..\..\src\Damn\Audio\CoreAudio.cs" Link="Audio\CoreAudio.cs" />
+  </ItemGroup>
+
+</Project>
