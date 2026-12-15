@@ -1,0 +1,115 @@
+# DAMN — Don't Alter My Noise (you, Windows)
+
+Something keeps changing your microphone level. Windows makes every new device you plug in the default without asking.
+DAMN watches your audio settings, puts them back when something else changes them, and logs **who probably did it**.
+
+- One portable `damn.exe` (~85 KB). No installer, no admin rights, nothing else to install. Windows 10 and 11.
+- Lives in the tray (red **D**). Double-click it for the live log.
+
+## Download
+
+Grab `damn.exe` from the [Releases](../../releases) page and run it. Windows SmartScreen will warn about an unsigned
+app the first time: **More info → Run anyway**.
+
+## What it does
+
+| Watches | Default behaviour |
+|---|---|
+| Microphone level and mute | **Locked**: changes not made by you are reverted within milliseconds |
+| Speaker / headphone level and mute | **Logged only** (you change these all the time). Lock per device in the tray menu |
+| Default device (playback and recording, all three Windows roles) | Switched back when something else changes it |
+| Devices being plugged in / removed | Logged; your preferred default is restored when it comes back |
+
+**Windows offers no way to block a change before it happens**, so DAMN reacts right after it: it undoes it, then asks
+or notifies. That can cause a brief blip.
+
+### How DAMN tells your changes from everyone else's
+
+Windows doesn't say who changed a setting. DAMN treats a change as yours when:
+
+- the Sound control panel, the volume mixer or Windows Settings was in the foreground, or
+- (playback only) the taskbar volume flyout was used or you just pressed a volume key, or
+- you changed it from DAMN's own tray menu ("Set level...", "Preferred default devices").
+
+Your changes are accepted and become the new locked value. Anything else gets reverted. Need to let an app change
+something? **Pause protection for 1 minute** from the tray menu.
+
+### New default devices
+
+When a device you haven't decided about becomes the default, DAMN switches back and asks in a small window at
+the bottom right:
+
+- **Use it (always allow)**: switch to it, and never ask again for this device
+- **Never as default**: always switch back silently
+- **Not now** (also after 10 s without answer): stays switched back, asks again next time
+
+You can change that decision per device in the tray menu.
+
+### Fights
+
+If something undoes DAMN's fix 5 times within 10 seconds (typical for an app's automatic gain control), DAMN stops
+fighting, so you don't get an endless volume tug-of-war. It tells you and names the suspects. Re-arm it from the tray
+menu after you've dealt with the culprit.
+
+## Reading the log
+
+`damn.log` sits next to `damn.exe` (or in `%LOCALAPPDATA%\DAMN` if that folder isn't writable). One line per event:
+
+```
+2026-12-15 21:04:11  MIC "Headset Mic" 80% -> 34%  REVERTED to 80%  suspects: [Discord.exe (pid 4242, mic stream active, foreground), chrome.exe (pid 777, mic stream open)]
+```
+
+Suspects are ranked by evidence:
+
+1. **mic/playback stream active/open**: the process had an audio stream on that device at that moment (strongest clue)
+2. **foreground**: it was the active window
+3. **started Ns ago**: it started shortly before. Catches scripts and helpers that change something and exit.
+   Start DAMN **as administrator** to use the WMI process-start trace, which also catches very short-lived processes.
+
+Also worth noting:
+- `ctx={guid}` means the app that made the change tagged it with its own ID. If you see the same GUID repeatedly, it's the same app.
+- "changed while DAMN wasn't watching" lines show differences found at startup.
+
+### Usual suspects for a drifting mic level
+
+Apps with **automatic gain control** often change the *Windows* mic level, not just their own slider. This is
+especially true of anything built on WebRTC:
+
+- Discord: *Voice & Video → Automatic Gain Control*
+- Chrome / Edge (Google Meet, web Discord, ...)
+- Teams, Zoom, Skype: *Automatically adjust microphone settings*
+- Steam voice chat, NVIDIA Broadcast, vendor audio tools (Realtek, ...), Voicemeeter
+
+## Building
+
+Needs the .NET 8 SDK (`winget install Microsoft.DotNet.SDK.8`). The app targets .NET Framework 4.8, which ships
+with Windows 10 and 11, so the resulting exe has no dependencies.
+
+```powershell
+dotnet test tests/Damn.Tests
+dotnet build src/Damn -c Release        # -> src/Damn/bin/Release/net48/damn.exe
+```
+
+Pushing a tag like `v0.1.0` makes GitHub Actions build `damn.exe` and attach it to a release.
+
+### damn-poke (test tool, not shipped)
+
+`tools/DamnPoke` plays the culprit so you can check that DAMN reacts:
+
+```powershell
+damn-poke list
+damn-poke vol mic 34 --hold 3          # change the mic level while holding it open (shows up as a suspect)
+damn-poke mute mic on
+damn-poke fight mic 20 8 300           # keep pushing: DAMN should give up after 5 reverts
+damn-poke default "CABLE" communications
+```
+
+## How it works
+
+- Core Audio `IAudioEndpointVolumeCallback` / `IMMNotificationClient` report changes after they happen.
+- DAMN tags its own changes with a fixed event-context GUID, so it can ignore its own reverts.
+- Setting the default device uses the undocumented-but-stable `IPolicyConfig` interface, like every other audio switcher.
+- All audio work runs on one dedicated thread. The decision logic (`src/Damn/Policy`) is free of Windows calls and unit tested.
+
+Not in v1: per-app volume (volume mixer) entries, exclusive mode / enhancements, and hooking other processes to
+*block* changes beforehand.
