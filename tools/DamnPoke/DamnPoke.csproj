@@ -10,6 +10,7 @@
   <ItemGroup>
     <Compile Include="..\..\src\Damn\Audio\CoreAudioInterop.cs" Link="Audio\CoreAudioInterop.cs" />
     <Compile Include="..\..\src\Damn\Audio\CoreAudio.cs" Link="Audio\CoreAudio.cs" />
+    <Compile Include="..\..\src\Damn\Audio\AppRouting.cs" Link="Audio\AppRouting.cs" />
   </ItemGroup>
 
 </Project>

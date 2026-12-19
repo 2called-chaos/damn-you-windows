@@ -30,6 +30,15 @@ namespace Damn.Infra
     public sealed class Settings
     {
         [DataMember(Order = 1)] public List<DeviceSettings> Devices = new List<DeviceSettings>();
+        /// <summary>Turns off fixing apps that ignore their saved device. (Negative, so a missing value means on.)</summary>
+        [DataMember(Order = 2)] public bool DisableRouteFix;
+        /// <summary>Exe paths (after the volume) whose saved device you removed: don't restore them from old entries.</summary>
+        [DataMember(Order = 3)] public List<string> NoRestoreRoutes = new List<string>();
+        /// <summary>Seconds between checks for apps playing on the default instead of their saved device. 0 = default (2).</summary>
+        [DataMember(Order = 4)] public int RouteScanSeconds;
+
+        public const int DefaultRouteScanSeconds = 2;
+        public int RouteScanInterval => RouteScanSeconds > 0 ? Math.Min(RouteScanSeconds, 3600) : DefaultRouteScanSeconds;
 
         public DeviceSettings Find(string id) => Devices.FirstOrDefault(d => d.Id == id);
 
@@ -42,6 +51,7 @@ namespace Damn.Infra
                 {
                     var s = (Settings)Serializer().ReadObject(fs);
                     s.Devices = s.Devices ?? new List<DeviceSettings>();
+                    s.NoRestoreRoutes = s.NoRestoreRoutes ?? new List<string>();
                     return s;
                 }
             }

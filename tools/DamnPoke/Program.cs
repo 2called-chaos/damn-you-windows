@@ -20,6 +20,8 @@ namespace DamnPoke
   damn-poke fight <target> <percent> [count=8] [intervalMs=300]   keep pushing a level (tests DAMN giving up)
   damn-poke hold  <target> <seconds>                            just open a stream on the device
   damn-poke default <target> [all|console|multimedia|communications]
+  damn-poke route <exe name or pid>                             show the app's saved device (Windows per-app routing)
+  damn-poke flip  <exe name or pid>                             switch its saved device to default and back
 
   <target> = mic | speaker | part of a device name | a device id";
 
@@ -38,6 +40,8 @@ namespace DamnPoke
                     case "fight": return Fight(e, args);
                     case "hold": return HoldCmd(e, args);
                     case "default": return Default(e, args);
+                    case "route": return Route(e, args, flip: false);
+                    case "flip": return Route(e, args, flip: true);
                     default: Console.WriteLine(Usage); return 1;
                 }
             }
@@ -138,6 +142,35 @@ namespace DamnPoke
             Thread.Sleep(500);
             var flow = CoreAudio.GetFlow(dev);
             Console.WriteLine($"default now: {NameOf(e, CoreAudio.GetDefaultId(e, flow, ERole.Console))} (DAMN may have switched back)");
+            return 0;
+        }
+
+        private static int Route(IMMDeviceEnumerator e, string[] a, bool flip)
+        {
+            var pids = int.TryParse(a[1], out var pid)
+                ? new[] { pid }
+                : System.Diagnostics.Process.GetProcessesByName(a[1].Replace(".exe", "")).Select(p => p.Id).ToArray();
+            if (pids.Length == 0) throw new ArgumentException($"no running process matches '{a[1]}'");
+            if (!AppRouting.Available) throw new InvalidOperationException("per-app routing unavailable: " + AppRouting.InitError);
+            foreach (var p in pids)
+            {
+                Console.WriteLine($"pid {p}  {AppRouting.NativeImagePath(p)}");
+                var saved = new System.Collections.Generic.List<(EDataFlow, ERole, string)>();
+                foreach (var flow in new[] { EDataFlow.Render, EDataFlow.Capture })
+                foreach (var role in CoreAudio.AllRoles)
+                {
+                    var id = AppRouting.GetSaved(p, flow, role);
+                    Console.WriteLine($"  {flow,-7} {role,-14} {(id == null ? "(default)" : NameOf(e, id) + "  " + id)}");
+                    if (id != null) saved.Add((flow, role, id));
+                }
+                if (!flip) continue;
+                if (saved.Count == 0) { Console.WriteLine("  nothing saved, nothing to flip"); continue; }
+                foreach (var (flow, role, _) in saved) AppRouting.SetSaved(p, flow, role, null);
+                Console.WriteLine("  switched to default, waiting 1s...");
+                Thread.Sleep(1000);
+                foreach (var (flow, role, id) in saved) AppRouting.SetSaved(p, flow, role, id);
+                Console.WriteLine("  switched back");
+            }
             return 0;
         }
 

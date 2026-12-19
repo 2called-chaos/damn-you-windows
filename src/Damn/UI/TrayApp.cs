@@ -100,6 +100,17 @@ namespace Damn.UI
 
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(BuildDefaultsMenu(snap));
+            var routeFix = new ToolStripMenuItem(snap.RouteFixAvailable
+                ? "Fix apps that ignore their device from Windows Settings"
+                : "Fix apps that ignore their device (unavailable on this Windows)")
+            {
+                Checked = snap.RouteFixAvailable && snap.RouteFixEnabled,
+                Enabled = snap.RouteFixAvailable,
+                ToolTipText = "When an app plays on the default device although Windows Settings has another device saved for it, " +
+                              "DAMN switches its device to default and back so it moves to the right one.",
+            };
+            routeFix.Click += (s, e) => _engine.SetRouteFix(!snap.RouteFixEnabled);
+            menu.Items.Add(routeFix);
             menu.Items.Add(BuildKnownDevicesHint());
 
             menu.Items.Add(new ToolStripSeparator());
