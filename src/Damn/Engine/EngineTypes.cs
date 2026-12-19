@@ -44,5 +44,7 @@ namespace Damn.Engine
         public HashSet<(EDataFlow, ERole)> DefaultStoodDown = new HashSet<(EDataFlow, ERole)>();
         public DateTime PausedUntil;
         public string ProcessTrackingMode;
+        public bool RouteFixEnabled;
+        public bool RouteFixAvailable;
     }
 }

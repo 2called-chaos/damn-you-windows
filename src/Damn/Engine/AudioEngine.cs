@@ -73,6 +73,23 @@ namespace Damn.Engine
         private bool _dirty;
         private DateTime _lastSave = DateTime.MinValue;
 
+        // per-app routing fix
+        private static readonly TimeSpan FlipHold = TimeSpan.FromSeconds(1);
+        private readonly RouteGuard _routeGuard = new RouteGuard();
+        /// <summary>Flips in progress: saved devices to put back, and when.</summary>
+        private readonly Dictionary<(int, EDataFlow), (DateTime At, List<(ERole Role, string Id)> Saved)> _flips =
+            new Dictionary<(int, EDataFlow), (DateTime, List<(ERole, string)>)>();
+        private readonly HashSet<(int, EDataFlow)> _routeRestoreChecked = new HashSet<(int, EDataFlow)>();
+        private readonly Dictionary<EDataFlow, HashSet<string>> _currentDefaults = new Dictionary<EDataFlow, HashSet<string>>();
+        private bool _defaultsDirty = true;
+        private RouteRegistryWatch _routeRegistry;
+        private List<SavedRoute> _routeSnapshot;
+        private bool _routeRegistryPending = true;
+        /// <summary>Start time of each process DAMN looked at, to forget it when it exits (or its pid gets reused).</summary>
+        private readonly Dictionary<int, long> _pidStart = new Dictionary<int, long>();
+        private DateTime _lastPidPrune = DateTime.MinValue;
+        private DateTime _lastRouteScan = DateTime.MinValue;
+
         /// <summary>How long ago a volume key was pressed (set by the UI, which owns the raw-input window).</summary>
         public Func<TimeSpan?> VolumeKeyAge { get; set; } = () => null;
 
@@ -112,6 +129,8 @@ namespace Damn.Engine
                 try
                 {
                     FlushCoalesced(force: true);
+                    FinishFlips(force: true); // never leave an app switched to default
+                    _routeRegistry?.Dispose();
                     if (_notificationClient != null) _enumerator.UnregisterEndpointNotificationCallback(_notificationClient);
                     foreach (var id in _endpoints.Keys.ToList()) Detach(id);
                     SaveSettings();
@@ -192,6 +211,10 @@ namespace Damn.Engine
                 _defaultGuard.SetPreferred(flow, role, id);
                 _log.Write($"preferred {FlowWord(flow)} device ({CoreAudio.RoleName(role)}): \"{NameOf(id)}\"");
             }
+
+            _log.Write(!AppRouting.Available
+                ? $"fixing apps that ignore their saved device: unavailable on this Windows ({AppRouting.InitError})"
+                : $"fixing apps that ignore their saved device: {(_settings.DisableRouteFix ? "off" : $"on, checking every {_settings.RouteScanInterval}s")}");
 
             _notificationClient = new NotificationClient(this);
             CoreAudio.Check(_enumerator.RegisterEndpointNotificationCallback(_notificationClient), "RegisterEndpointNotificationCallback");
@@ -300,6 +323,7 @@ namespace Damn.Engine
 
         private void HandleDefault(EDataFlow flow, ERole role, string newId, ProcessRef fg, DateTime now)
         {
+            _defaultsDirty = true;
             if (flow != EDataFlow.Render && flow != EDataFlow.Capture) return;
 
             var before = _defaultGuard.GetPreferred(flow, role);
@@ -384,6 +408,7 @@ namespace Damn.Engine
 
         private void HandleDeviceState(string id, DeviceState state)
         {
+            _defaultsDirty = true; // a device that comes or goes can change the default
             if (state == DeviceState.Active)
             {
                 if (_endpoints.ContainsKey(id)) return;
@@ -534,6 +559,218 @@ namespace Damn.Engine
             return SuspectList.Build(ep.Flow, streams, fg.Name, fg.Pid, _tracker.Snapshot(), now, _ownPid);
         }
 
+        // ---------------------------------------------------------------- per-app routing
+
+        /// <summary>
+        /// Finds apps that play on the default device although Windows has another device saved for them,
+        /// and flips their saved device to default and back so they reopen their stream on the right one.
+        /// Also puts back saved devices Windows lost because the drive's volume number changed.
+        ///
+        /// Cheap by design: an app that ignores its saved device always ends up on a default device, so only the
+        /// default devices' sessions are listed. An app's saved device is listed only while that app plays on a
+        /// default device (to see whether it plays there too) or while DAMN is fixing it.
+        /// </summary>
+        private void ScanRoutes()
+        {
+            if (_settings.DisableRouteFix || _enumerator == null || !AppRouting.Available) return;
+            var now = DateTime.Now;
+            var paused = now < _pausedUntil;
+
+            if (_defaultsDirty)
+            {
+                _defaultsDirty = false;
+                foreach (var flow in new[] { EDataFlow.Render, EDataFlow.Capture })
+                    _currentDefaults[flow] = new HashSet<string>(CoreAudio.AllRoles.Select(r => CoreAudio.GetDefaultId(_enumerator, flow, r)).Where(id => id != null));
+            }
+            CheckRouteRegistry();
+            if (now - _lastPidPrune > TimeSpan.FromSeconds(30)) PruneRoutePids(now);
+
+            // 1. who is on a default device (idle sessions too: a lost route shows up there first)
+            var listed = new Dictionary<string, List<SessionInfo>>();
+            var seen = new Dictionary<(int Pid, EDataFlow Flow), HashSet<string>>();
+            void List(string endpointId, bool addNew)
+            {
+                if (listed.ContainsKey(endpointId) || !_endpoints.TryGetValue(endpointId, out var ep)) return;
+                List<SessionInfo> sessions;
+                try { sessions = CoreAudio.GetSessions(ep.Device); } catch { sessions = new List<SessionInfo>(); }
+                listed[endpointId] = sessions;
+                foreach (var s in sessions)
+                {
+                    if (s.ProcessId <= 0 || s.ProcessId == _ownPid || s.IsSystemSounds || s.State == AudioSessionState.Expired) continue;
+                    var key = (s.ProcessId, ep.Flow);
+                    if (!seen.TryGetValue(key, out var active))
+                    {
+                        if (!addNew) continue;
+                        seen[key] = active = new HashSet<string>();
+                    }
+                    if (s.State == AudioSessionState.Active) active.Add(ep.Id);
+                }
+            }
+            foreach (var pair in _currentDefaults)
+            foreach (var id in pair.Value)
+                List(id, addNew: true);
+            foreach (var key in _routeGuard.Tracked)
+                if (!seen.ContainsKey(key)) seen[key] = new HashSet<string>();
+
+            foreach (var pair in seen)
+            {
+                var key = pair.Key;
+                if (_flips.ContainsKey(key)) continue;
+                if (!_pidStart.ContainsKey(key.Pid)) _pidStart[key.Pid] = AppRouting.ProcessStartTime(key.Pid);
+
+                var saved = SavedRoute(key.Pid, key.Flow);
+                if (saved == null && _routeRestoreChecked.Add(key)) saved = TryRestoreLostRoute(key.Pid, key.Flow, AppRouting.NativeImagePath(key.Pid));
+
+                // 2. only now look at its saved device: does it play there as well?
+                if (saved != null && !pair.Value.Contains(saved) && (pair.Value.Count > 0 || _routeGuard.Tracked.Contains(key)))
+                    List(saved, addNew: false);
+
+                var defaults = _currentDefaults.TryGetValue(key.Flow, out var d0) ? d0 : new HashSet<string>();
+                var obs = new RouteObservation { ProcessId = key.Pid, Flow = key.Flow, SavedId = saved, ActiveOn = pair.Value, Defaults = defaults };
+                var d = _routeGuard.Evaluate(obs, paused, now);
+                var wrong = pair.Value.FirstOrDefault(id => id != saved && defaults.Contains(id));
+                if (d.Action == RouteAction.None) continue; // the app's name costs a process lookup: only when there's something to say
+                var header = $"ROUTING {AppLabel(key.Pid)}";
+                switch (d.Action)
+                {
+                    case RouteAction.Flip:
+                        StartFlip(key.Pid, key.Flow, now);
+                        _log.Write($"{header} plays on \"{NameOf(wrong)}\" (the default) instead of its saved {FlowWord(key.Flow)} device " +
+                                   $"\"{NameOf(saved)}\"  FLIPPED to default and back (try {d.Attempt}/{_routeGuard.MaxAttempts})");
+                        break;
+                    case RouteAction.Fixed:
+                        _log.Write($"{header} now plays on its saved device \"{NameOf(saved)}\"  FIXED after {d.Attempt} {(d.Attempt == 1 ? "try" : "tries")}");
+                        if (_notified.Add("route:" + Foreground.NameOf(key.Pid)))
+                            RaiseNotify("DAMN", $"{Foreground.NameOf(key.Pid)} ignored its saved device and played on the default. Moved it back to \"{NameOf(saved)}\".");
+                        break;
+                    case RouteAction.GiveUp:
+                        _log.Write($"{header} still plays on \"{NameOf(wrong)}\" instead of \"{NameOf(saved)}\"  GAVE UP after {d.Attempt} tries " +
+                                   "(DAMN tries again when the app restarts)");
+                        RaiseNotify("DAMN: couldn't move an app", $"{Foreground.NameOf(key.Pid)} keeps playing on \"{NameOf(wrong)}\" instead of its saved \"{NameOf(saved)}\".");
+                        break;
+                }
+            }
+        }
+
+        /// <summary>
+        /// A saved device that disappears from the registry was removed by you (Settings: back to "Default", or the
+        /// Reset button). DAMN only removes one during a flip, and puts it back within a second. Remember the removal,
+        /// so DAMN never resurrects it from an old entry for another volume number.
+        /// </summary>
+        private void CheckRouteRegistry()
+        {
+            if (_routeRegistry == null) _routeRegistry = new RouteRegistryWatch(); // created on the worker thread, which lives as long as DAMN
+            if (_routeRegistry.Changed()) _routeRegistryPending = true;
+            if (!_routeRegistryPending || _flips.Count > 0) return; // mid-flip the registry is briefly missing the entry
+            _routeRegistryPending = false;
+
+            List<SavedRoute> now;
+            try { now = AppRouting.ReadRegistry(); } catch { return; }
+            if (_routeSnapshot != null)
+            {
+                var (removed, added) = RouteGuard.DiffRegistry(_routeSnapshot, now);
+                foreach (var tail in added)
+                    if (_settings.NoRestoreRoutes.Remove(tail)) _dirty = true;
+                foreach (var tail in removed)
+                {
+                    if (!_settings.NoRestoreRoutes.Contains(tail))
+                    {
+                        _settings.NoRestoreRoutes.Add(tail);
+                        _dirty = true;
+                    }
+                    _log.Write($"ROUTING saved device of \"{System.IO.Path.GetFileName(tail)}\" was removed in Windows, " +
+                               "taken as your change: DAMN won't put it back");
+                }
+            }
+            _routeSnapshot = now;
+        }
+
+        private void PruneRoutePids(DateTime now)
+        {
+            _lastPidPrune = now;
+            foreach (var pair in _pidStart.ToList())
+            {
+                if (AppRouting.ProcessStartTime(pair.Key) == pair.Value && pair.Value != 0) continue;
+                _pidStart.Remove(pair.Key);
+                _routeGuard.Forget(pair.Key);
+                _routeRestoreChecked.RemoveWhere(k => k.Item1 == pair.Key);
+            }
+        }
+
+        private static string SavedRoute(int pid, EDataFlow flow)
+            => AppRouting.GetSaved(pid, flow, ERole.Console) ?? AppRouting.GetSaved(pid, flow, ERole.Multimedia);
+
+        private void StartFlip(int pid, EDataFlow flow, DateTime now)
+        {
+            var saved = CoreAudio.AllRoles
+                .Select(r => (Role: r, Id: AppRouting.GetSaved(pid, flow, r)))
+                .Where(x => x.Id != null)
+                .ToList();
+            if (saved.Count == 0) return;
+            _flips[(pid, flow)] = (now + FlipHold, saved);
+            try
+            {
+                foreach (var (role, _) in saved) AppRouting.SetSaved(pid, flow, role, null);
+            }
+            catch (Exception ex)
+            {
+                _log.Write($"ERROR switching {AppLabel(pid)} to default: {ex.Message}");
+                FinishFlips(force: true);
+            }
+        }
+
+        private void FinishFlips(bool force)
+        {
+            var now = DateTime.Now;
+            foreach (var pair in _flips.Where(f => force || now >= f.Value.At).ToList())
+            {
+                _flips.Remove(pair.Key);
+                foreach (var (role, id) in pair.Value.Saved)
+                {
+                    try { AppRouting.SetSaved(pair.Key.Item1, pair.Key.Item2, role, id); }
+                    catch (Exception ex) { _log.Write($"ERROR putting {AppLabel(pair.Key.Item1)} back on \"{NameOf(id)}\": {ex.Message}"); }
+                }
+            }
+        }
+
+        /// <summary>Windows keys saved devices by \Device\HarddiskVolumeN\... and that number can change between boots.
+        /// Then the app silently follows the default. Put back the newest entry for the same path on another volume number.</summary>
+        private string TryRestoreLostRoute(int pid, EDataFlow flow, string nativePath)
+        {
+            var tail = AppRouting.PathTail(nativePath);
+            if (tail == null || _settings.NoRestoreRoutes.Contains(tail.ToLowerInvariant())) return null;
+            List<SavedRoute> lost;
+            try { lost = RouteGuard.PickLostRoutes(AppRouting.ReadRegistry(), nativePath, flow); }
+            catch { return null; }
+            lost = lost.Where(r => _endpoints.ContainsKey(r.DeviceId)).ToList();
+            if (lost.Count == 0) return null;
+            try
+            {
+                foreach (var r in lost) AppRouting.SetSaved(pid, flow, r.Role, r.DeviceId);
+            }
+            catch (Exception ex)
+            {
+                _log.Write($"ERROR restoring the saved device of {AppLabel(pid)}: {ex.Message}");
+                return null;
+            }
+            var id = lost.First().DeviceId;
+            _log.Write($"ROUTING {AppLabel(pid)} had lost its saved {FlowWord(flow)} device (Windows saved it for " +
+                       $"{lost.First().NativePath.Split('\\').Skip(2).FirstOrDefault()}, the drive is now {nativePath.Split('\\').Skip(2).FirstOrDefault()})  " +
+                       $"RESTORED \"{NameOf(id)}\"");
+            return SavedRoute(pid, flow) ?? id;
+        }
+
+        private static string AppLabel(int pid) => $"{Foreground.NameOf(pid)}.exe (pid {pid})";
+
+        public void SetRouteFix(bool enabled) => Post(() =>
+        {
+            _settings.DisableRouteFix = !enabled;
+            _dirty = true;
+            if (!enabled) FinishFlips(force: true);
+            _log.Write($"fixing apps that ignore their saved device: {(enabled ? "on" : "off")} (set by you)");
+            RaiseStateChanged();
+        });
+
         // ---------------------------------------------------------------- log coalescing & housekeeping
 
         /// <summary>Dragging a slider produces dozens of events per second. Merge them into one line.</summary>
@@ -568,6 +805,12 @@ namespace Damn.Engine
         private void Housekeeping()
         {
             FlushCoalesced(force: false);
+            FinishFlips(force: false);
+            if (DateTime.Now - _lastRouteScan >= TimeSpan.FromSeconds(_settings.RouteScanInterval))
+            {
+                _lastRouteScan = DateTime.Now;
+                ScanRoutes();
+            }
             if (_pauseEndPending && DateTime.Now >= _pausedUntil)
             {
                 _pauseEndPending = false;
@@ -597,7 +840,13 @@ namespace Damn.Engine
 
         public EngineSnapshot GetSnapshot() => Invoke(() =>
         {
-            var snap = new EngineSnapshot { PausedUntil = _pausedUntil, ProcessTrackingMode = _tracker.Mode };
+            var snap = new EngineSnapshot
+            {
+                PausedUntil = _pausedUntil,
+                ProcessTrackingMode = _tracker.Mode,
+                RouteFixEnabled = !_settings.DisableRouteFix,
+                RouteFixAvailable = AppRouting.Available,
+            };
             foreach (var ep in _endpoints.Values.OrderBy(e => e.Flow).ThenBy(e => e.Name))
             {
                 var ds = _settings.Find(ep.Id);
